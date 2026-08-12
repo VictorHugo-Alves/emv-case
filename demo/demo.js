@@ -3426,6 +3426,27 @@ const LINHA_DISPARO = {
   base: 'int', enviados: 'int', entregues: 'int', lidos: 'int', cliques: 'int',
   taxa_entrega: 'float', taxa_abertura: 'float', taxa_clique: 'float', custo: 'float',
 }
+
+// Remendos: chaves que o front lê mas que não apareceram na resposta
+// capturada (ficaram ausentes naquele momento). Entram por cima da forma
+// do cache, sem substituí-la.
+const REMENDOS = {
+  'sem-trafego': {
+    totals: {
+      leads_spend: 'float', leads_impressions: 'int', leads_clicks: 'int',
+      leads_cpm: 'float', leads_ctr: 'float', leads_cpc: 'float', leads_cpl: 'float',
+      leads_page_views: 'int', leads_connect_rate: 'float',
+      leads_impressions_fb: 'int', leads_clicks_fb: 'int',
+      leads_cpm_fb: 'float', leads_ctr_fb: 'float', leads_cpc_fb: 'float', leads_cpl_fb: 'float',
+      leads_spend_gg: 'float', leads_impressions_gg: 'int', leads_clicks_gg: 'int',
+      leads_cpm_gg: 'float', leads_ctr_gg: 'float', leads_cpc_gg: 'float',
+      fb_by_type: {
+        captacao: 'float', remarketing: 'float', aquecimento: 'float',
+        lembrete: 'float', distribuicao: 'float',
+      },
+    },
+  },
+}
 const FORMAS_EXTRA = {
   // ---- Desafio Vértice (evento online de venda de ingresso) ----
   'visao-geral': {
@@ -3695,6 +3716,46 @@ function coerirNo(o) {
     if (tem('pesquisa')) o.pesquisa = Math.round(vend * 0.53)
   }
 
+  // as variantes por plataforma (_fb, _gg) precisam da mesma coerência,
+  // senão o cartão mostra o valor do Google e um travessão no Facebook
+  for (const suf of ['_fb', '_gg']) {
+    const g = n('spend' + suf), im = n('impressions' + suf), cl = n('clicks' + suf), ld = n('leads' + suf)
+    if (o['cpm' + suf] != null && im && g) o['cpm' + suf] = por(g, im, 1000)
+    if (o['cpc' + suf] != null && cl && g) o['cpc' + suf] = por(g, cl, 1)
+    if (o['ctr' + suf] != null && im && cl) o['ctr' + suf] = Math.min(6.5, por(cl, im, 100))
+    if (o['cpl' + suf] != null && ld && g) o['cpl' + suf] = por(g, ld, 1)
+  }
+
+  // agregados = soma das plataformas, quando as duas existem
+  const somaSuf = (base) => {
+    const a = n(base + '_fb'), b = n(base + '_gg')
+    return (a != null || b != null) ? (a || 0) + (b || 0) : null
+  }
+  for (const base of ['spend', 'impressions', 'clicks', 'leads']) {
+    const t = somaSuf(base)
+    if (t != null && o[base] != null) o[base] = Math.round(t * 100) / 100
+  }
+  {
+    const g = n('spend'), im = n('impressions'), cl = n('clicks'), ld = n('leads')
+    if (o.cpm != null && im && g) o.cpm = por(g, im, 1000)
+    if (o.cpc != null && cl && g) o.cpc = por(g, cl, 1)
+    if (o.ctr != null && im && cl) o.ctr = Math.min(6.5, por(cl, im, 100))
+    if (o.cpl != null && ld && g) o.cpl = por(g, ld, 1)
+    if (o.connect_rate != null && cl && n('page_views')) o.connect_rate = Math.min(98, por(n('page_views'), cl, 100))
+  }
+
+  // a família leads_* é o mesmo funil restrito às campanhas de captação:
+  // as derivadas dela precisam sair das bases dela, não das gerais
+  for (const suf of ['', '_fb', '_gg']) {
+    const g = n('leads_spend' + suf), im = n('leads_impressions' + suf), cl = n('leads_clicks' + suf)
+    const ld = n('leads' + suf), pvw = n('leads_page_views' + suf)
+    if (o['leads_cpm' + suf] != null && im && g) o['leads_cpm' + suf] = por(g, im, 1000)
+    if (o['leads_cpc' + suf] != null && cl && g) o['leads_cpc' + suf] = por(g, cl, 1)
+    if (o['leads_ctr' + suf] != null && im && cl) o['leads_ctr' + suf] = Math.min(6.5, por(cl, im, 100))
+    if (o['leads_cpl' + suf] != null && ld && g) o['leads_cpl' + suf] = por(g, ld, 1)
+    if (o['leads_connect_rate' + suf] != null && cl && pvw) o['leads_connect_rate' + suf] = Math.min(98, por(pvw, cl, 100))
+  }
+
   // qualquer taxa remanescente fica dentro de faixa crível
   for (const [k, v] of Object.entries(o)) {
     if (typeof v !== 'number' || !ESCALA_PCT.test(k)) continue
@@ -3735,8 +3796,21 @@ const APELIDOS = {
   'sem-disparos': 'sem-disparos-jun2026',
   'sem-trafego-atual': 'sem-trafego-jul2026',
 }
+function fundir(base, extra) {
+  if (!extra) return base
+  if (!base) return extra
+  const out = { ...base }
+  for (const [k, v] of Object.entries(extra)) {
+    out[k] = (v && typeof v === 'object' && !Array.isArray(v)) ? fundir(base[k], v) : v
+  }
+  return out
+}
+
 const FORMAS = new Proxy({}, {
-  get: (_, k) => FORMAS_EXTRA[k] ?? FORMAS_CACHE[k] ?? FORMAS_CACHE[APELIDOS[k]],
+  get: (_, k) => {
+    const base = FORMAS_EXTRA[k] ?? FORMAS_CACHE[k] ?? FORMAS_CACHE[APELIDOS[k]]
+    return REMENDOS[k] ? fundir(base, REMENDOS[k]) : base
+  },
   has: (_, k) => !!(FORMAS_EXTRA[k] || FORMAS_CACHE[k] || FORMAS_CACHE[APELIDOS[k]]),
 })
 
@@ -3808,15 +3882,34 @@ console.info(
 // --------------------------------------------------------------------
 const DEMO_PROJETO = "emv"
 
+// Cada repositório é o caso de UM evento. Deixar as abas dos outros no topo
+// faz a demo parecer um painel genérico e joga o visitante para dentro de
+// projeto que não é o daquele caso. Some com as demais e ativa a certa.
+function isolarProjeto() {
+  const alvo = document.querySelector(`.tab-btn[data-tab="${DEMO_PROJETO}"]`)
+  if (!alvo) return false
+
+  document.querySelectorAll('.tabs-bar .tab-btn').forEach((b) => {
+    if (b.dataset.tab !== DEMO_PROJETO) b.remove()
+  })
+  document.querySelectorAll('.tab-content').forEach((c) => {
+    if (c.id !== 'tab-' + DEMO_PROJETO) c.remove()
+  })
+
+  alvo.classList.add('active')
+  const painel = document.getElementById('tab-' + DEMO_PROJETO)
+  if (painel) painel.classList.add('active')
+  alvo.click()
+  return true
+}
+
 window.addEventListener('load', () => {
   if (!DEMO_PROJETO || DEMO_PROJETO.startsWith('__')) return
-  // o painel monta as abas de forma assíncrona: tenta até a aba existir
-  let tentativas = 0
-  const abrir = setInterval(() => {
-    const btn = document.querySelector(`.tab-btn[data-tab="${DEMO_PROJETO}"]`)
-    if (btn) { btn.click(); clearInterval(abrir) }
-    if (++tentativas > 40) clearInterval(abrir)
-  }, 120)
+  // o painel monta as abas de forma assíncrona: tenta até existirem
+  let n = 0
+  const t = setInterval(() => {
+    if (isolarProjeto() || ++n > 50) clearInterval(t)
+  }, 100)
 })
 
 })();
